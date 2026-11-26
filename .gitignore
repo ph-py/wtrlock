@@ -1,0 +1,17 @@
+# Rust build artifacts
+/target/
+
+# Legacy Python reference implementation
+legacy/
+
+# Release artifacts (.deb, tarballs, binaries)
+releases/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+
+# Editor / OS files
+.DS_Store
+*.swp
+*~
