@@ -16,7 +16,7 @@
 - **Full XKB keyboard support (`libxkbcommon`)**:
   - Layouts and variants (`br`, `us`, `abnt2`, `intl`, etc.).
   - Dead keys / Compose support (`~`, `^`, `´`, `` ` `` — e.g. `ã`, `ê`, `á`).
-  - Automatic synchronization of initial **Caps Lock** and **Num Lock** state from physical keyboard LEDs.
+  - Automatic synchronization of **Caps Lock** and **Num Lock** with physical keyboard LEDs (at startup and in real time while locked).
   - Waits briefly for keys held during invocation (`Enter`, `Super+L`) to be released before grabbing.
 - **PAM authentication (`libpam`)** with `syslog` (`LOG_AUTH`) auditing.
 
@@ -75,7 +75,7 @@ For daily use, run `wtrlock` directly or bind `/usr/local/bin/wtrlock` to a keyb
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
-| `--layout <LAYOUT>` | `br` | XKB keyboard layout (e.g. `br`, `us`). |
+| `--layout <LAYOUT>` | `us` | XKB keyboard layout (e.g. `us`, `br`). |
 | `--variant <VARIANT>` | `""` | XKB layout variant (e.g. `abnt2`, `intl`). |
 | `--user <USER>` | session user | Target user (allowed **only** when invoked directly as `root`; blocked via `pkexec`). |
 | `--pam-service <SERVICE>` | `login` | PAM service (custom value allowed **only** as `root`; `pkexec` always enforces `login`). |

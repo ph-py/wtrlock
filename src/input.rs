@@ -8,7 +8,7 @@
 //! - Fail Securely (Kohnfelder, Ch. 4): RAII `Drop` guarantees `ungrab()` on
 //!   normal exit, error, signal, or panic.
 
-use evdev::{AbsoluteAxisType, Device, EventType, Key, LedType, RelativeAxisType};
+use evdev::{AbsoluteAxisType, Device, EventType, InputEvent, Key, LedType, RelativeAxisType};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
@@ -73,18 +73,38 @@ impl std::fmt::Debug for InputManager {
 }
 
 impl InputManager {
-    /// Discovers input devices, waits briefly for currently held keys (e.g., `Enter`
-    /// or `Super+L`) to be released, grabs all keyboards/pointers, and starts `udev`.
+    /// Discovers input devices, opens candidate keyboards/pointers once (avoiding
+    /// Linux `evdev_release` `synchronize_rcu()` stalls), waits briefly for invocation
+    /// keys to be released, grabs all keyboards/pointers, and starts `udev`.
     pub fn lock_all() -> io::Result<Self> {
         let paths = list_event_device_paths();
 
-        // Wait briefly for keys held during invocation (like Enter or Super+L) to be released.
-        wait_for_keys_released(&paths, Duration::from_secs(2));
+        // Pre-filter via sysfs and open each candidate device ONCE.
+        let mut opened: Vec<(PathBuf, DeviceRole, Device)> = Vec::new();
+        for path in paths {
+            if !sysfs_might_be_keyboard_or_pointer(&path) {
+                continue;
+            }
+            if let Ok(Some((role, device))) = open_verified_device(&path) {
+                opened.push((path, role, device));
+            }
+        }
+
+        // Wait briefly on already-open keyboards for any shortcut key (e.g. Enter, Super+L, Ctrl+') to be released.
+        wait_for_keys_released(&opened, Duration::from_millis(500));
 
         let mut devices = HashMap::new();
-        for path in paths {
-            if let Ok(Some(grabbed)) = open_and_grab(&path) {
-                devices.insert(path, grabbed);
+        for (path, role, mut device) in opened {
+            if device.grab().is_ok() {
+                devices.insert(
+                    path.clone(),
+                    GrabbedDevice {
+                        path,
+                        role,
+                        device,
+                        grabbed: true,
+                    },
+                );
             }
         }
 
@@ -115,6 +135,55 @@ impl InputManager {
             }
         }
         (caps, num)
+    }
+
+    /// Mirrors the current XKB Caps Lock and Num Lock states to physical keyboard LEDs
+    /// (`EV_LED`) so the user retains visual feedback while devices are grabbed.
+    pub fn sync_physical_leds(&mut self, caps_on: bool, num_on: bool) {
+        let events = [
+            InputEvent::new(EventType::LED, LedType::LED_CAPSL.0, i32::from(caps_on)),
+            InputEvent::new(EventType::LED, LedType::LED_NUML.0, i32::from(num_on)),
+        ];
+        for entry in self.devices.values_mut() {
+            if entry.role != DeviceRole::Keyboard {
+                continue;
+            }
+            if entry.device.supported_events().contains(EventType::LED) {
+                let _ = entry.device.send_events(&events);
+            }
+        }
+    }
+
+    /// Drains and discards pending kernel `evdev` events from every grabbed device,
+    /// strictly bounded by batch count and time budget so it can never hang or starve `--timeout`.
+    pub fn drain_all_pending_events(&mut self) {
+        const MAX_DRAIN_BATCHES_PER_DEVICE: usize = 16;
+        const MAX_DRAIN_DURATION: Duration = Duration::from_millis(50);
+
+        let drain_deadline = Instant::now() + MAX_DRAIN_DURATION;
+        let mut disconnected = Vec::new();
+        for (path, entry) in &mut self.devices {
+            for _ in 0..MAX_DRAIN_BATCHES_PER_DEVICE {
+                if Instant::now() >= drain_deadline {
+                    break;
+                }
+                match entry.device.fetch_events() {
+                    Ok(iter) => {
+                        if iter.count() == 0 {
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        disconnected.push(path.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        for path in disconnected {
+            self.devices.remove(&path);
+        }
     }
 
     #[must_use]
@@ -291,18 +360,19 @@ fn classify_device(device: &Device) -> DeviceRole {
     DeviceRole::Ignore
 }
 
-/// TOCTOU-verified open + `EVIOCGRAB` for a single `/dev/input/event*` device.
-fn open_and_grab(path: &Path) -> io::Result<Option<GrabbedDevice>> {
+/// Opens and TOCTOU-verifies a single `/dev/input/event*` device without extra open/close
+/// cycles (avoiding kernel `evdev_release` `synchronize_rcu()` latency).
+fn open_verified_device(path: &Path) -> io::Result<Option<(DeviceRole, Device)>> {
     if !is_valid_event_path(path) {
         return Ok(None);
     }
 
-    // Step 1: Open with O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK and verify char device major 13.
-    let expected_id = verify_input_char_device(path)?;
+    // Step 1: `lstat` verifies the path is not a symlink and is a char device with major 13.
+    let expected_id = lstat_input_char_device(path)?;
 
-    // Step 2: Open with `evdev::Device::open` and verify the resulting fd matches the
-    // exact same `(st_dev, st_ino, st_rdev)` inode (eliminating TOCTOU symlink swaps).
-    let mut device = Device::open(path)?;
+    // Step 2: Open once with `evdev::Device::open` and verify the resulting fd matches
+    // the exact same `(st_dev, st_ino, st_rdev)` inode before any privileged ioctl/grab.
+    let device = Device::open(path)?;
     let fd = device.as_raw_fd();
     let actual_id = stat_raw_fd(fd)?;
     if actual_id != expected_id {
@@ -320,6 +390,15 @@ fn open_and_grab(path: &Path) -> io::Result<Option<GrabbedDevice>> {
         return Ok(None);
     }
 
+    Ok(Some((role, device)))
+}
+
+/// TOCTOU-verified open + `EVIOCGRAB` for a single `/dev/input/event*` device (used by hotplug).
+fn open_and_grab(path: &Path) -> io::Result<Option<GrabbedDevice>> {
+    let Some((role, mut device)) = open_verified_device(path)? else {
+        return Ok(None);
+    };
+
     device.grab()?;
     Ok(Some(GrabbedDevice {
         path: path.to_path_buf(),
@@ -336,27 +415,17 @@ struct DeviceInodeId {
     rdev: u64,
 }
 
-fn verify_input_char_device(path: &Path) -> io::Result<DeviceInodeId> {
+fn lstat_input_char_device(path: &Path) -> io::Result<DeviceInodeId> {
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Caminho contém byte NUL."))?;
 
-    // SAFETY: `c_path` is a valid NUL-terminated path.
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        )
-    };
-    if fd < 0 {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is a valid NUL-terminated path and `st` is writable storage.
+    if unsafe { libc::lstat(c_path.as_ptr(), &mut st) } != 0 {
         return Err(io::Error::last_os_error());
     }
 
-    let result = stat_raw_fd(fd);
-    // SAFETY: `fd` was just opened by `libc::open`.
-    unsafe {
-        libc::close(fd);
-    }
-    result
+    validate_input_stat(&st)
 }
 
 fn stat_raw_fd(fd: RawFd) -> io::Result<DeviceInodeId> {
@@ -366,6 +435,10 @@ fn stat_raw_fd(fd: RawFd) -> io::Result<DeviceInodeId> {
         return Err(io::Error::last_os_error());
     }
 
+    validate_input_stat(&st)
+}
+
+fn validate_input_stat(st: &libc::stat) -> io::Result<DeviceInodeId> {
     let is_char_dev = (st.st_mode & libc::S_IFMT) == libc::S_IFCHR;
     let major = libc::major(st.st_rdev);
     if !is_char_dev || major != INPUT_CHAR_DEVICE_MAJOR {
@@ -382,6 +455,93 @@ fn stat_raw_fd(fd: RawFd) -> io::Result<DeviceInodeId> {
     })
 }
 
+/// Checks a bit in a Linux sysfs input capability bitmap (space-separated hex `unsigned long` words,
+/// most-significant word first).
+fn sysfs_bit_is_set(bitmap: &str, bit: usize) -> bool {
+    let word_bits = usize::BITS as usize;
+    let words: Vec<&str> = bitmap.split_whitespace().collect();
+    let word_from_right = bit / word_bits;
+    if word_from_right >= words.len() {
+        return false;
+    }
+    let word_idx = words.len() - 1 - word_from_right;
+    let Ok(val) = usize::from_str_radix(words[word_idx], 16) else {
+        return false;
+    };
+    (val & (1usize << (bit % word_bits))) != 0
+}
+
+/// Fast sysfs pre-filter that skips non-keyboard/non-pointer devices (e.g. ALSA HDMI jacks,
+/// power/sleep buttons, PC speaker) without opening `/dev/input/event*` (avoiding kernel
+/// `synchronize_rcu()` stalls on `close()`). Falls back to `true` if sysfs is unavailable.
+fn sysfs_might_be_keyboard_or_pointer(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return true;
+    };
+    let cap_dir = Path::new("/sys/class/input")
+        .join(name)
+        .join("device/capabilities");
+
+    let Ok(ev) = fs::read_to_string(cap_dir.join("ev")) else {
+        return true;
+    };
+
+    // EV_KEY = 1, EV_REL = 2, EV_ABS = 3
+    let has_key = sysfs_bit_is_set(&ev, usize::from(EventType::KEY.0));
+    let has_rel = sysfs_bit_is_set(&ev, usize::from(EventType::RELATIVE.0));
+    let has_abs = sysfs_bit_is_set(&ev, usize::from(EventType::ABSOLUTE.0));
+    if !has_key && !has_rel && !has_abs {
+        return false;
+    }
+
+    if has_key {
+        if let Ok(key_caps) = fs::read_to_string(cap_dir.join("key")) {
+            let key_bits = [
+                Key::KEY_A.0,
+                Key::KEY_ENTER.0,
+                Key::KEY_KP0.0,
+                Key::KEY_KPENTER.0,
+                Key::BTN_LEFT.0,
+                Key::BTN_TOUCH.0,
+            ];
+            if key_bits
+                .iter()
+                .any(|&b| sysfs_bit_is_set(&key_caps, usize::from(b)))
+            {
+                return true;
+            }
+        } else {
+            return true;
+        }
+    }
+
+    if has_rel {
+        if let Ok(rel_caps) = fs::read_to_string(cap_dir.join("rel")) {
+            if sysfs_bit_is_set(&rel_caps, usize::from(RelativeAxisType::REL_X.0))
+                || sysfs_bit_is_set(&rel_caps, usize::from(RelativeAxisType::REL_Y.0))
+            {
+                return true;
+            }
+        } else {
+            return true;
+        }
+    }
+
+    if has_abs {
+        if let Ok(abs_caps) = fs::read_to_string(cap_dir.join("abs")) {
+            if sysfs_bit_is_set(&abs_caps, usize::from(AbsoluteAxisType::ABS_X.0))
+                || sysfs_bit_is_set(&abs_caps, usize::from(AbsoluteAxisType::ABS_MT_POSITION_X.0))
+            {
+                return true;
+            }
+        } else {
+            return true;
+        }
+    }
+
+    false
+}
+
 fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     // SAFETY: Standard `fcntl` F_GETFL/F_SETFL on an open file descriptor.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -394,28 +554,34 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-/// Waits up to `max_wait` for any currently pressed keyboard keys to be released
-/// before grabbing, preventing stuck `Enter` or shortcut keys (`Super+L`).
-fn wait_for_keys_released(paths: &[PathBuf], max_wait: Duration) {
+/// Maximum evdev keycode treated as a standard keyboard key (excludes pointer buttons/vendor bits).
+const MAX_STANDARD_KEYBOARD_KEY: u16 = 255;
+
+/// Waits up to `max_wait` on already-open keyboards for any standard keyboard key (`code <= 255`)
+/// to be released before grabbing, covering any custom desktop shortcut while ignoring
+/// non-keyboard/vendor bits (`> 255`) and avoiding extra open/close cycles.
+fn wait_for_keys_released(opened: &[(PathBuf, DeviceRole, Device)], max_wait: Duration) {
+    let keyboards: Vec<&Device> = opened
+        .iter()
+        .filter(|(_, role, _)| *role == DeviceRole::Keyboard)
+        .map(|(_, _, dev)| dev)
+        .collect();
+
+    if keyboards.is_empty() {
+        return;
+    }
+
     let deadline = Instant::now() + max_wait;
     while Instant::now() < deadline {
-        let mut any_pressed = false;
-        for path in paths {
-            if let Ok(dev) = Device::open(path) {
-                if classify_device(&dev) == DeviceRole::Keyboard {
-                    if let Ok(keys) = dev.get_key_state() {
-                        if keys.iter().next().is_some() {
-                            any_pressed = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if !any_pressed {
+        let any_held = keyboards.iter().any(|dev| {
+            dev.get_key_state()
+                .map(|keys| keys.iter().any(|k| k.0 <= MAX_STANDARD_KEYBOARD_KEY))
+                .unwrap_or(false)
+        });
+        if !any_held {
             return;
         }
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -433,5 +599,25 @@ mod tests {
         assert!(!is_valid_event_path(Path::new("/dev/input/event1a")));
         assert!(!is_valid_event_path(Path::new("/dev/input/../tty0")));
         assert!(!is_valid_event_path(Path::new("/tmp/event0")));
+    }
+
+    #[test]
+    fn parses_sysfs_capability_bitmaps() {
+        // EV_SYN | EV_SW (e.g., HDA NVidia HDMI/DP jack) -> no KEY/REL/ABS
+        assert!(!sysfs_bit_is_set("21", usize::from(EventType::KEY.0)));
+        assert!(!sysfs_bit_is_set("21", usize::from(EventType::RELATIVE.0)));
+        assert!(!sysfs_bit_is_set("21", usize::from(EventType::ABSOLUTE.0)));
+
+        // Keyboard ev=120013 -> has EV_KEY (bit 1)
+        assert!(sysfs_bit_is_set("120013", usize::from(EventType::KEY.0)));
+
+        // Multi-word key bitmap: bit 272 (BTN_LEFT) is bit 16 of word 4 from right on 64-bit
+        if usize::BITS == 64 {
+            assert!(sysfs_bit_is_set("30000 0 0 0 0", usize::from(Key::BTN_LEFT.0)));
+            assert!(!sysfs_bit_is_set(
+                "8000 10000000000000 0",
+                usize::from(Key::KEY_A.0)
+            ));
+        }
     }
 }

@@ -89,6 +89,19 @@ fn main() -> ExitCode {
         }
     };
 
+    // 4b. Prevent concurrent instances (e.g. double-pressed keyboard shortcut) from racing on evdev grabs.
+    let _instance_lock = match privilege::InstanceLock::try_acquire() {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            eprintln!("wtrlock já está em execução.");
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     // 5. Initialize XKB decoder before locking devices (Fail Securely on bad layout).
     let mut decoder = match XkbDecoder::new(&config.layout, &config.variant) {
         Ok(dec) => dec,
@@ -115,14 +128,15 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let (caps_on, num_on) = input_mgr.detect_initial_leds();
-    decoder.sync_leds(caps_on, num_on);
+    let (mut last_caps, mut last_num) = input_mgr.detect_initial_leds();
+    decoder.sync_leds(last_caps, last_num);
 
     audit.notice(&format!(
         "Screen locked for user '{}' ({} devices grabbed).",
         identity.target_user,
         input_mgr.device_count()
     ));
+    eprintln!("wtrlock: dispositivos travados. Digite sua senha + Enter para destravar.");
 
     let deadline = if config.timeout_secs > 0 {
         Some(Instant::now() + Duration::from_secs(config.timeout_secs))
@@ -189,12 +203,20 @@ fn main() -> ExitCode {
         }
 
         let mut unlocked = false;
+        let mut auth_failed = false;
         for (idx, (_, path)) in dev_fds.iter().enumerate() {
             if (poll_fds[idx].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) == 0 {
                 continue;
             }
             for (code, value) in input_mgr.drain_key_events(path) {
-                match decoder.process_key(code, value) {
+                let action = decoder.process_key(code, value);
+                let (caps, num) = decoder.led_states();
+                if (caps, num) != (last_caps, last_num) {
+                    input_mgr.sync_physical_leds(caps, num);
+                    last_caps = caps;
+                    last_num = num;
+                }
+                match action {
                     KeyAction::Text(text) => {
                         let _ = secret.push_str(&text);
                     }
@@ -228,16 +250,31 @@ fn main() -> ExitCode {
                                     "Authentication failed for user '{}'.",
                                     identity.target_user
                                 ));
-                                thread::sleep(FAILED_AUTH_DELAY);
+                                let sleep_dur = match deadline {
+                                    Some(limit) => limit
+                                        .saturating_duration_since(Instant::now())
+                                        .min(FAILED_AUTH_DELAY),
+                                    None => FAILED_AUTH_DELAY,
+                                };
+                                if !sleep_dur.is_zero() {
+                                    thread::sleep(sleep_dur);
+                                }
+                                auth_failed = true;
+                                break;
                             }
                         }
                     }
                     KeyAction::Ignore => {}
                 }
             }
-            if unlocked {
+            if unlocked || auth_failed {
                 break;
             }
+        }
+
+        if auth_failed {
+            input_mgr.drain_all_pending_events();
+            decoder.reset_depressed_modifiers();
         }
 
         if unlocked {

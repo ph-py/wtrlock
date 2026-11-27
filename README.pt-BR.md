@@ -16,7 +16,7 @@ O `wtrlock` captura exclusivamente todos os dispositivos de entrada (teclados, k
 - **Teclado XKB completo (`libxkbcommon`)**:
   - Layouts e variantes (`br`, `us`, `abnt2`, `intl`, etc.).
   - Suporte a *dead keys* / Compose (`~`, `^`, `´`, `` ` `` — ex.: `ã`, `ê`, `á`).
-  - Sincronização automática do estado inicial de **Caps Lock** e **Num Lock** a partir dos LEDs físicos.
+  - Sincronização automática de **Caps Lock** e **Num Lock** com os LEDs físicos do teclado (no início e em tempo real durante o bloqueio).
   - Espera inteligente para teclas pressionadas no momento da invocação (`Enter`, `Super+L`) serem soltas antes do *grab*.
 - **Autenticação via PAM (`libpam`)** com auditoria em `syslog` (`LOG_AUTH`).
 
@@ -75,7 +75,7 @@ Para uso diário, execute `wtrlock` diretamente ou associe `/usr/local/bin/wtrlo
 
 | Opção | Padrão | Descrição |
 | :--- | :--- | :--- |
-| `--layout <LAYOUT>` | `br` | Layout XKB do teclado (ex.: `br`, `us`). |
+| `--layout <LAYOUT>` | `us` | Layout XKB do teclado (ex.: `us`, `br`). |
 | `--variant <VARIANT>` | `""` | Variante do layout XKB (ex.: `abnt2`, `intl`). |
 | `--user <USER>` | usuário da sessão | Usuário alvo (permitido **apenas** quando executado diretamente como `root`; bloqueado via `pkexec`). |
 | `--pam-service <SERVICE>` | `login` | Serviço PAM (customização permitida **apenas** como `root`; via `pkexec` usa sempre `login`). |

@@ -11,11 +11,69 @@
 
 use crate::config::ValidatedConfig;
 use std::env;
-use std::ffi::{CStr, OsString};
+use std::ffi::{CStr, CString, OsString};
 use std::fmt;
+use std::os::fd::RawFd;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
+
+/// RAII single-instance lock (`flock`) preventing concurrent `wtrlock` invocations
+/// (e.g. accidental double-press of a desktop keyboard shortcut) from racing on `evdev` grabs.
+#[derive(Debug)]
+pub struct InstanceLock {
+    fd: RawFd,
+}
+
+impl InstanceLock {
+    /// Attempts to acquire an exclusive non-blocking lock on `/run/wtrlock.lock`.
+    /// Returns `Ok(None)` if another `wtrlock` instance already holds the lock.
+    pub fn try_acquire() -> Result<Option<Self>, String> {
+        const LOCK_PATH: &str = "/run/wtrlock.lock";
+        let c_path = CString::new(LOCK_PATH).map_err(|e| e.to_string())?;
+
+        // SAFETY: `c_path` is a valid NUL-terminated static path; `O_NOFOLLOW` prevents symlink attacks.
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "Falha ao abrir lockfile {LOCK_PATH}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        // SAFETY: `fd` is a valid open file descriptor.
+        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(fd);
+            }
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                return Ok(None);
+            }
+            return Err(format!("Falha ao adquirir lock de instância única: {err}"));
+        }
+
+        Ok(Some(Self { fd }))
+    }
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            // SAFETY: Closing `fd` atomically releases the `flock`.
+            unsafe {
+                libc::close(self.fd);
+            }
+            self.fd = -1;
+        }
+    }
+}
 
 /// Hardens the current process against memory inspection (`ptrace`, core dumps).
 pub fn harden_process() -> Result<(), String> {

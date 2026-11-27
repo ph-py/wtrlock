@@ -28,8 +28,8 @@ pub const MAX_TIMEOUT_SECS: u64 = 86_400;
     about = "Bloqueio transparente de teclado e mouse no Wayland (inspirado no xtrlock)"
 )]
 pub struct RawCli {
-    /// Layout XKB do teclado (ex.: br, us)
-    #[arg(long, default_value = "br")]
+    /// Layout XKB do teclado (ex.: us, br)
+    #[arg(long, default_value = "us")]
     pub layout: String,
 
     /// Variante do layout XKB (ex.: abnt2, intl)

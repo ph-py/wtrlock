@@ -95,6 +95,25 @@ impl XkbDecoder {
         }
     }
 
+    /// Returns the current `(caps_lock, num_lock)` locked states from XKB.
+    #[must_use]
+    pub fn led_states(&self) -> (bool, bool) {
+        let caps = self
+            .state
+            .mod_name_is_active(xkb::MOD_NAME_CAPS, xkb::STATE_MODS_LOCKED);
+        let num = self
+            .state
+            .mod_name_is_active(xkb::MOD_NAME_NUM, xkb::STATE_MODS_LOCKED);
+        (caps, num)
+    }
+
+    /// Clears any stuck depressed/latched modifiers (e.g., `Shift`, `Ctrl`, `Alt`)
+    /// while preserving the current locked `Caps Lock` and `Num Lock` states.
+    pub fn reset_depressed_modifiers(&mut self) {
+        let locked = self.state.serialize_mods(xkb::STATE_MODS_LOCKED);
+        self.state.update_mask(0, 0, locked, 0, 0, 0);
+    }
+
     /// Processes a single evdev key event (`value`: 0 = release, 1 = press, 2 = repeat).
     pub fn process_key(&mut self, evdev_code: u16, value: i32) -> KeyAction {
         if evdev_code > MAX_KEYBOARD_EVDEV_CODE {
@@ -136,9 +155,7 @@ impl XkbDecoder {
                 if let Some(ref mut compose) = self.compose_state {
                     compose.reset();
                 }
-                if value == 1 {
-                    self.state.update_key(keycode, xkb::KeyDirection::Down);
-                }
+                self.reset_depressed_modifiers();
                 return KeyAction::Escape;
             }
             _ => {}
@@ -244,7 +261,36 @@ mod tests {
     fn caps_lock_led_sync_changes_case() {
         let mut decoder = XkbDecoder::new("us", "").expect("us keymap");
         decoder.sync_leds(true, false);
+        assert_eq!(decoder.led_states(), (true, false));
         // Evdev keycode 30 = KEY_A
         assert_eq!(decoder.process_key(30, 1), KeyAction::Text("A".to_string()));
+    }
+
+    #[test]
+    fn caps_lock_toggle_updates_led_states() {
+        let mut decoder = XkbDecoder::new("us", "").expect("us keymap");
+        assert_eq!(decoder.led_states(), (false, false));
+        // Evdev keycode 58 = KEY_CAPSLOCK
+        let _ = decoder.process_key(58, 1);
+        let _ = decoder.process_key(58, 0);
+        assert_eq!(decoder.led_states(), (true, false));
+        assert_eq!(decoder.process_key(30, 1), KeyAction::Text("A".to_string()));
+
+        let _ = decoder.process_key(58, 1);
+        let _ = decoder.process_key(58, 0);
+        assert_eq!(decoder.led_states(), (false, false));
+        assert_eq!(decoder.process_key(30, 1), KeyAction::Text("a".to_string()));
+    }
+
+    #[test]
+    fn escape_resets_stuck_depressed_modifiers_while_keeping_caps_lock() {
+        let mut decoder = XkbDecoder::new("us", "").expect("us keymap");
+        // Evdev keycode 42 = KEY_LEFTSHIFT pressed without release
+        let _ = decoder.process_key(42, 1);
+        assert_eq!(decoder.process_key(30, 1), KeyAction::Text("A".to_string()));
+
+        // Esc should clear stuck Shift
+        assert_eq!(decoder.process_key(EVDEV_KEY_ESC, 1), KeyAction::Escape);
+        assert_eq!(decoder.process_key(30, 1), KeyAction::Text("a".to_string()));
     }
 }
